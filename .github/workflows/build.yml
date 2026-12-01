@@ -1,0 +1,98 @@
+name: Bauen
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    name: Mac-App + DMG
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Oberfläche exportieren
+        run: python3 tools/export_ui.py build/ui
+      - name: Kompilieren (Apple-Chip + Intel)
+        run: |
+          swiftc -O -target arm64-apple-macos12  -o build/fs-arm64 mac/Sources/*.swift
+          swiftc -O -target x86_64-apple-macos12 -o build/fs-x86   mac/Sources/*.swift
+      - name: App-Paket zusammenbauen
+        run: |
+          APP="build/Fundstück.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          lipo -create -output "$APP/Contents/MacOS/Fundstueck" build/fs-arm64 build/fs-x86
+          cp build/ui/* "$APP/Contents/Resources/"
+          cp mac/AppIcon.icns "$APP/Contents/Resources/"
+          cp mac/Info.plist "$APP/Contents/Info.plist"
+          plutil -replace CFBundleShortVersionString -string "1.0.${GITHUB_RUN_NUMBER}" "$APP/Contents/Info.plist"
+          plutil -replace CFBundleVersion -string "${GITHUB_RUN_NUMBER}" "$APP/Contents/Info.plist"
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --verbose "$APP"
+      - name: DMG und ZIP erstellen
+        run: |
+          mkdir -p dmgroot
+          cp -R "build/Fundstück.app" dmgroot/
+          ln -s /Applications dmgroot/Programme
+          hdiutil create -volname "Fundstück" -srcfolder dmgroot -ov -format UDZO Fundstueck.dmg
+          ditto -c -k --keepParent "build/Fundstück.app" Fundstueck-Mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: |
+            Fundstueck.dmg
+            Fundstueck-Mac.zip
+
+  android:
+    name: Android-APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: APK bauen
+        run: |
+          set -e
+          SDK="$ANDROID_HOME"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" > /dev/null
+          BT="$SDK/build-tools/34.0.0"
+          JAR="$SDK/platforms/android-34/android.jar"
+          sed -i "s/android:versionCode=\"1\"/android:versionCode=\"${GITHUB_RUN_NUMBER}\"/; s/android:versionName=\"1.0\"/android:versionName=\"1.0.${GITHUB_RUN_NUMBER}\"/" android/AndroidManifest.xml
+          python3 tools/export_ui.py android/assets
+          mkdir -p build/classes build/gen build/dex
+          "$BT/aapt" package -f -m -J build/gen -M android/AndroidManifest.xml -S android/res -I "$JAR"
+          javac -nowarn -source 8 -target 8 -bootclasspath "$JAR" -d build/classes build/gen/de/fundstueck/app/R.java android/src/de/fundstueck/app/*.java
+          "$BT/d8" --release --min-api 23 --lib "$JAR" --output build/dex $(find build/classes -name '*.class')
+          "$BT/aapt" package -f -M android/AndroidManifest.xml -S android/res -A android/assets -I "$JAR" -F build/unsigned.apk
+          (cd build/dex && "$BT/aapt" add ../unsigned.apk classes.dex)
+          "$BT/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
+          "$BT/apksigner" sign --ks android/fundstueck.jks --ks-pass pass:fundstueck --key-pass pass:fundstueck --out Fundstueck.apk build/aligned.apk
+          "$BT/apksigner" verify Fundstueck.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: Fundstueck.apk
+
+  release:
+    name: Veröffentlichen
+    needs: [mac, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Release anlegen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp web/fundstueck.py dist/
+          gh release create "v1.0.${GITHUB_RUN_NUMBER}" \
+            --title "Fundstück 1.0.${GITHUB_RUN_NUMBER}" \
+            --notes "Mac: Fundstueck.dmg (oder Fundstueck-Mac.zip) · Android: Fundstueck.apk · Python-Version für Termux/Linux: fundstueck.py" \
+            dist/mac/Fundstueck.dmg dist/mac/Fundstueck-Mac.zip dist/android/Fundstueck.apk dist/fundstueck.py
